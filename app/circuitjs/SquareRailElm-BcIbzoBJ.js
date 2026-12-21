@@ -1,0 +1,1 @@
+import{U as e,s as t}from"./circuitjs-DVDxoNUg.js";var SquareRailElm=class extends t{constructor(t,n){super(t,n,e.WF_SQUARE)}getDumpClass(){return t}getShortcut(){return 0}};export{SquareRailElm};

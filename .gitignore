@@ -1,0 +1,5 @@
+node_modules/
+videos/
+selftest-output.txt
+CLAUDE.md
+.idea/
