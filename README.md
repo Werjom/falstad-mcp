@@ -1,39 +1,136 @@
 # falstad-mcp
 
-MCP server that lets Claude build and run circuits in Paul Falstad's CircuitJS1 simulator
-(GPL-2.0-or-later; `app/` is a build of https://github.com/pfalstad/circuitjs1, `ts/` port).
-It serves `app/` on localhost and drives it in an Edge/Chrome window through Playwright
-(set `FALSTAD_HEADLESS=1` to hide the window).
-Needs Node 18+ and an installed Edge or Chrome (or set `FALSTAD_BROWSER_PATH`).
+**Claude собирает и проверяет электрические схемы в симуляторе Falstad, а вы смотрите на это вживую.**
 
-## Check it works
-    npm install
-    npm run selftest
-Expected: open end peaks near 8.57 V at the line end, matched 120 ohm line near 4.29 V.
+Пишете обычными словами «собери секундомер на 555», и на экране открывается окно симулятора, где схема появляется деталь за деталью. Claude сам запускает её, измеряет напряжения и объясняет результат.
 
-## Connect to Claude Desktop (claude_desktop_config.json)
-    {
-      "mcpServers": {
-        "falstad": {
-          "command": "node",
-          "args": ["C:\\path\\to\\falstad-mcp\\server.js"]
-        }
-      }
+*English: an MCP server that lets Claude build, run and measure circuits in Paul Falstad's CircuitJS1 simulator, in a visible browser window. Setup: `npm install`, `npm run selftest`, then add `server.js` to your MCP client config (see below).*
+
+![Секундомер на таймере 555](docs/stopwatch-555.png)
+
+## Что нужно
+
+- [Node.js](https://nodejs.org) 18 или новее
+- Microsoft Edge или Google Chrome
+- [Claude Desktop](https://claude.ai/download) или другой клиент с поддержкой MCP
+
+Проверено на Windows 11 с Node.js 26 и Edge. Симулятор уже лежит в репозитории, интернет для работы схем не нужен.
+
+## Установка
+
+**1. Скачайте и установите**
+
+```
+git clone https://github.com/Werjom/falstad-mcp.git
+cd falstad-mcp
+npm install
+```
+
+**2. Проверьте, что работает**
+
+```
+npm run selftest
+```
+
+Должно быть две строки `PASS`: около 8.57 В на открытом конце линии и около 4.29 В с нагрузкой 120 Ом.
+
+> Если PowerShell пишет, что выполнение сценариев отключено, используйте `npm.cmd` вместо `npm`.
+
+**3. Подключите к Claude Desktop**
+
+Откройте Settings → Developer → Edit Config и добавьте в `claude_desktop_config.json` (укажите свой путь, обратные слеши двойные):
+
+```json
+{
+  "mcpServers": {
+    "falstad": {
+      "command": "node",
+      "args": ["C:\\path\\to\\falstad-mcp\\server.js"]
     }
+  }
+}
+```
 
-## Tools
-build_transmission_line, load_circuit, run_simulation, read_node_voltage, export_circuit, screenshot.
-load_circuit assembles the circuit part by part in the visible window.
-Signals are read from labeled nodes (element 207), e.g. `vstart`, `vend`.
+Если в файле уже есть другие записи, не стирайте их, а добавьте `falstad` рядом.
 
-## Examples (`examples/`)
-- `power-supply.txt`: bridge rectifier, zener + NPN regulator, switched load, scopes
-- `stopwatch.txt`: 00-59 stopwatch on counters and 7-segment displays
-- `stopwatch-555.txt`: the same from a single 5 V input, clocked at 10 Hz by a 555
-- `button-pullup.txt`: button with and without a pull-up resistor, showing mains pickup
+**4. Полностью перезапустите Claude Desktop.** Закрыть окно мало: в Windows нажмите правой кнопкой на значок в трее и выберите Quit.
 
-`open-falstad.bat` opens the bundled simulator in the default browser (needs Python).
+## Как узнать, что всё подключилось
 
-## License
-GPL-2.0-or-later, see `COPYING.txt`. CircuitJS1 is by Paul Falstad and contributors;
-source of the bundled build: https://github.com/pfalstad/circuitjs1 (`ts/`).
+Напишите в новом чате:
+
+> Построй в falstad линию 120 Ом с открытым концом и покажи пик на vend
+
+Должно открыться окно симулятора, а в ответе будет около 8.57 В.
+
+## Что можно попросить
+
+- «Собери блок питания на 5 В и покажи пульсации»
+- «Покажи, зачем кнопке подтягивающий резистор»
+- «Собери мигалку на 555 с частотой 2 Гц, медленно, чтобы я видел сборку»
+- «Загрузи `examples/stopwatch-555.txt` и запусти»
+- «Экспортируй схему»: полученный текст можно вставить в обычный Falstad
+
+В окне симулятора можно и самому нажимать кнопки и менять номиналы: Claude работает с той схемой, которая сейчас открыта.
+
+## Инструменты
+
+| Инструмент | Что делает |
+|---|---|
+| `load_circuit` | Собирает схему по тексту Falstad. `build_seconds`: длительность сборки на экране, `start`: оставить схему работать |
+| `run_simulation` | Прогоняет заданное время и возвращает форму сигнала, минимум и максимум |
+| `read_node_voltage` | Напряжение в точке сейчас |
+| `build_transmission_line` | Готовая схема длинной линии: сопротивление, задержка, нагрузка |
+| `export_circuit` | Текущая схема в формате XML |
+| `screenshot` | Снимок окна симулятора |
+
+Напряжение измеряется только в точках, помеченных элементом Labeled Node (код `207`).
+
+## Примеры
+
+| Файл | Что внутри |
+|---|---|
+| [stopwatch-555.txt](examples/stopwatch-555.txt) | Секундомер 00–59 от одного входа 5 В, такт 10 Гц от таймера 555 |
+| [stopwatch.txt](examples/stopwatch.txt) | Тот же секундомер с готовым генератором |
+| [button-pullup.txt](examples/button-pullup.txt) | Кнопка без резистора и с подтяжкой, видна наводка от сети |
+| [power-supply.txt](examples/power-supply.txt) | Диодный мост, стабилитрон, транзистор и переменная нагрузка |
+
+**Кнопка без подтяжки ловит наводку, с подтяжкой стоит ровно:**
+
+![Кнопка с подтягивающим резистором и без](docs/button-pullup.png)
+
+**Блок питания 5 В:**
+
+![Блок питания](docs/power-supply.png)
+
+## Открыть симулятор без Claude
+
+В Windows дважды щёлкните `open-falstad.bat` (нужен Python): симулятор откроется в браузере. Чтобы загрузить пример, вставьте его текст через импорт из текста в меню «Файл».
+
+Это отдельное окно, схемы из окна Claude сами в нём не появляются.
+
+## Настройки
+
+Переменные окружения, все необязательные:
+
+| Переменная | Значение |
+|---|---|
+| `FALSTAD_HEADLESS=1` | Не показывать окно |
+| `FALSTAD_BROWSER_PATH` | Путь к браузеру, если Edge или Chrome не находится сам |
+
+## Если не работает
+
+- **Claude не видит `falstad`:** проверьте путь в конфиге и полностью перезапустите Claude. Если не помогло, укажите в `command` полный путь к Node, например `C:\\Program Files\\nodejs\\node.exe`.
+- **`No Edge/Chrome found`:** установите браузер или задайте `FALSTAD_BROWSER_PATH`.
+- **`Unknown node(s)`:** такой метки нет в схеме, доступные перечислены в тексте ошибки.
+- **`timed_out: true`:** схема не успела просчитаться за 45 секунд, уменьшите время симуляции.
+
+## Как это устроено
+
+`server.js` принимает команды Claude по протоколу MCP. `sim.js` раздаёт папку `app` на локальном адресе, открывает её в браузере через Playwright и управляет симулятором. `circuits.js` содержит генератор длинной линии и обработку сигналов.
+
+## Лицензия
+
+GPL-2.0-or-later, текст в [COPYING.txt](COPYING.txt).
+
+Симулятор CircuitJS1 создал Paul Falstad вместе с другими авторами. В папке `app` лежит сборка из https://github.com/pfalstad/circuitjs1 (каталог `ts/`). Этот проект неофициальный и не связан с авторами симулятора.
