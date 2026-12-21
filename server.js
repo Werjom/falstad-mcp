@@ -2,10 +2,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import fs from "node:fs";
 import * as sim from "./sim.js";
+import { record } from "./record.js";
 import { transmissionLine, downsample, stats } from "./circuits.js";
 
-const server = new McpServer({ name: "falstad-circuit-sim", version: "0.1.0" });
+const server = new McpServer({ name: "falstad-circuit-sim", version: "0.2.0" });
 const text = (s) => ({ content: [{ type: "text", text: typeof s === "string" ? s : JSON.stringify(s, null, 1) }] });
 const fail = (e) => ({ isError: true, content: [{ type: "text", text: String(e?.message ?? e) }] });
 // one simulator page is shared, so calls run strictly one after another
@@ -33,6 +35,32 @@ server.registerTool("load_circuit", {
 }, wrap(async ({ circuit, build_seconds, start }) => { await sim.buildLive(circuit, build_seconds);
   if (start) await sim.setRunning(true);
   return text({ loaded: true, nodes: await sim.labels() }); }));
+
+// In-chat view (MCP Apps): the host renders view.html inside the message and passes it the tool result.
+const VIEW = "ui://falstad/circuit-view.html", VIEW_MIME = "text/html;profile=mcp-app";
+server.registerResource("circuit-view", VIEW, { mimeType: VIEW_MIME, description: "Animated circuit shown inside the chat" }, async () => ({
+  contents: [{ uri: VIEW, mimeType: VIEW_MIME, text: fs.readFileSync(new URL("./view.html", import.meta.url), "utf8"), _meta: { ui: { prefersBorder: true } } }] }));
+
+server.registerTool("show_in_chat", {
+  description: "Simulate a circuit in Falstad without opening any window and show it to the user right inside the chat: the drawing with moving current, " +
+    "voltage colours, waveforms of labeled nodes (207) and sliders for the main values. Prefer this when the user asks to show or explain a circuit; " +
+    "use load_circuit when they want the live simulator window. Label the nodes worth plotting (e.g. in, out).",
+  inputSchema: { circuit: z.string().optional().describe("Falstad text or XML; default = the circuit loaded last"),
+    title: z.string().max(120).optional().describe("short caption, in the user's language"),
+    duration_ms: z.number().positive().optional().describe("recorded time; default = 3 periods of the slowest source, or 1000 time steps. Set it for circuits without a periodic source (555, logic)"),
+    settle_ms: z.number().min(0).optional().describe("time simulated before recording; default = 5 periods, or 0 without a periodic source"),
+    changes: z.array(z.object({ index: z.number().int().min(0), key: z.enum(["fr", "r", "c", "l", "p"]), value: z.number().min(0) })).max(20).optional()
+      .describe("used by the sliders in the chat; leave empty") },
+  _meta: { ui: { resourceUri: VIEW }, "ui/resourceUri": VIEW },
+}, wrap(async ({ circuit, title, duration_ms, settle_ms, changes }) => {
+  circuit ??= await sim.openCircuit();
+  if (!circuit) throw new Error("No circuit loaded yet; pass `circuit`.");
+  const r = await record({ circuit, changes, duration: duration_ms && duration_ms / 1000, settle: settle_ms === undefined ? undefined : settle_ms / 1000 });
+  const nodes = Object.fromEntries(Object.entries(r.nodes).filter(([, s]) => s).map(([n, s]) => [n, { min: +s.min.toFixed(4), max: +s.max.toFixed(4), final: +s.final.toFixed(4) }]));
+  // the recording goes to the view through _meta, so it costs the model no context
+  return { ...text({ shown_in_chat: "if the client supports MCP Apps; otherwise use load_circuit and screenshot", recorded_ms: r.duration * 1000, timed_out: r.timedOut, nodes }),
+    _meta: { falstad: { title, packed: r.packed, args: { duration_ms, settle_ms, title } } } };
+}));
 
 server.registerTool("run_simulation", {
   description: "Advance the simulation by `duration_ns` nanoseconds and return voltage waveforms (downsampled) plus min/max/final for labeled nodes. " +

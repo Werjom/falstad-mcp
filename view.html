@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Falstad</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1f1f1f);--fg:light-dark(#191919,#eee);--dim:light-dark(#666,#a5a5a5);--line:light-dark(#ddd,#444);--accent:light-dark(#185fa5,#85b7eb)}
+*{box-sizing:border-box}
+html{height:auto}body{margin:0;padding:12px;background:var(--bg);color:var(--fg);font:14px/1.4 var(--font-sans,system-ui,sans-serif)}
+#title{font-weight:500;font-size:16px;margin:0 0 8px}#title:empty{display:none}
+#stage{position:relative;background:#000;border-radius:8px;overflow:hidden;line-height:0}
+#stage svg{display:block;width:100%;height:auto;max-height:460px}
+#dots{position:absolute;inset:0}
+.bar{display:flex;align-items:center;gap:10px;margin:10px 0}
+button,select{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:8px;padding:5px 12px;cursor:pointer}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input[type=range]{flex:1;min-width:0;accent-color:var(--accent)}
+#time{min-width:84px;text-align:right;font-variant-numeric:tabular-nums}
+#plot{display:block;width:100%;height:170px;touch-action:none;cursor:ew-resize}
+#legend{display:flex;flex-wrap:wrap;gap:4px 16px;margin:4px 0 0;font-variant-numeric:tabular-nums}
+#legend label{display:flex;align-items:center;gap:6px;cursor:pointer}#legend i{width:16px;height:3px;border-radius:2px}
+.param{display:flex;align-items:center;gap:10px;margin:6px 0}.param label{width:130px;color:var(--dim)}.param output{width:90px;text-align:right;font-weight:500}
+summary{cursor:pointer;color:var(--dim);margin:6px 0}
+#status{color:var(--dim);min-height:20px;margin-top:4px}#status.err{color:light-dark(#a32d2d,#f09595)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<p id="title"></p>
+<div id="main" hidden>
+  <div id="stage"><div id="circuit"></div><svg id="dots" fill="#ffd500" aria-hidden="true"></svg></div>
+  <div class="bar"><button id="play">Пауза</button>
+    <input id="seek" type="range" min="0" max="1" step="0.001" value="0" aria-label="Время">
+    <span id="time"></span>
+    <select id="speed" aria-label="Скорость"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select></div>
+  <canvas id="plot" aria-label="Графики напряжений"></canvas>
+  <div id="legend"></div>
+  <div id="params"></div>
+</div>
+<div id="status" role="status">Считаю схему…</div>
+<script>
+const $ = (id) => document.getElementById(id), SVGNS = "http://www.w3.org/2000/svg";
+const COLORS = ["#378ADD", "#D85A30", "#1D9E75", "#D4537E", "#BA7517", "#7F77DD", "#639922", "#878787"];
+const LOOP_S = 6, GAP = 16;   // one recording plays in 6 s; dots are 16 px apart, as in Falstad
+
+// ---- MCP Apps messages (JSON-RPC over postMessage) ----
+let nextId = 1; const waiting = new Map(); let canCall = false;
+const post = (m) => parent.postMessage({ jsonrpc: "2.0", ...m }, "*");
+const request = (method, params) => new Promise((ok, no) => { const id = nextId++; waiting.set(id, [ok, no]); post({ id, method, params }); });
+addEventListener("message", ({ source, data: m }) => {
+  if (source !== parent || m?.jsonrpc !== "2.0") return;
+  if (!m.method) { const w = waiting.get(m.id); waiting.delete(m.id); if (w) m.error ? w[1](new Error(m.error.message)) : w[0](m.result); return; }
+  if (m.method === "ui/notifications/tool-result") onResult(m.params);
+  else if (m.method === "ui/notifications/tool-cancelled") status("Расчёт отменён.", true);
+  else if (m.method === "ui/notifications/host-context-changed") context(m.params);
+  else if (m.method === "ui/resource-teardown") { playing = false; post({ id: m.id, result: {} }); }
+  else if (m.method === "ping") post({ id: m.id, result: {} });
+  else if (m.id !== undefined) post({ id: m.id, error: { code: -32601, message: "Method not found" } });
+});
+function context(c) {
+  if (c?.theme) document.documentElement.style.colorScheme = c.theme;
+  const font = c?.styles?.variables?.["--font-sans"]; if (font) document.documentElement.style.setProperty("--font-sans", font);
+  if (data) draw();
+}
+const status = (s, err) => { $("status").textContent = s; $("status").className = err ? "err" : ""; };
+
+// ---- recording ----
+let data, frames, offsets, origin, playing = !matchMedia("(prefers-reduced-motion: reduce)").matches, pos = 0, last = 0, shown = -1, args = {}, hiddenNodes = new Set();
+async function unpack(b64) {
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  return JSON.parse(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text());
+}
+async function onResult(r) {
+  try {
+    const f = r?._meta?.falstad;
+    if (r?.isError) return status(r.content?.find((c) => c.type === "text")?.text ?? "Ошибка расчёта.", true);
+    if (!f) return status("Этот клиент не передал запись расчёта.", true);
+    data = await unpack(f.packed); args = f.args ?? args; $("title").textContent = f.title ?? "";
+    let cur = [];
+    frames = data.frames.map((x) => { cur = x.f ? x.f.slice() : cur.slice(); for (let i = 0; i < (x.d?.length ?? 0); i += 2) cur[x.d[i]] = x.d[i + 1]; return { list: cur, node: null }; });
+    // dot positions = integral of the current; the largest current moves about one gap in 0.15 s
+    const max = Math.max(1e-15, ...data.currents.flat().map(Math.abs)), dt = LOOP_S / frames.length;
+    offsets = [data.dots.map(() => 0)];
+    data.currents.forEach((c, k) => offsets.push(c.map((i, j) => offsets[k][j] + Math.sign(i) * Math.sqrt(Math.abs(i) / max) * 105 * dt)));
+    $("main").hidden = false; shown = -1; pos %= 1; status("");
+    legend(); params(); draw();
+  } catch (e) { status("Не удалось показать схему: " + e.message, true); }
+}
+function frameNode(k) {
+  const f = frames[k];
+  if (!f.node) {
+    const doc = new DOMParser().parseFromString(f.list.map((i) => data.dict[i]).join(""), "image/svg+xml"), root = doc.documentElement;
+    if (root.localName !== "svg") throw new Error("повреждённый кадр");
+    root.querySelectorAll("script,foreignObject,a,image").forEach((n) => n.remove());
+    root.setAttribute("viewBox", `0 0 ${root.getAttribute("width")} ${root.getAttribute("height")}`);
+    root.setAttribute("role", "img"); root.setAttribute("aria-label", "Схема"); root.removeAttribute("width"); root.removeAttribute("height");
+    f.node = document.importNode(root, true);
+  }
+  return f.node;
+}
+function draw() {
+  const n = frames.length, k = Math.min(n - 1, Math.floor(pos * n));
+  if (k !== shown) {
+    const node = frameNode(k); $("circuit").replaceChildren(node); shown = k;
+    $("dots").setAttribute("viewBox", node.getAttribute("viewBox"));
+    const m = /translate\(([-\d.]+)[, ]+([-\d.]+)\)/.exec(node.innerHTML); origin = m ? [+m[1], +m[2]] : [0, 0];
+  }
+  const frac = pos * n - k, pts = [];
+  data.dots.forEach(([x1, y1, x2, y2, gap], j) => {
+    const len = Math.hypot(x2 - x1, y2 - y1); if (!len || Math.abs(data.currents[k][j]) < 1e-12) return;
+    const o = offsets[k][j] + (offsets[k + 1][j] - offsets[k][j]) * frac, a = gap && len > gap ? (len - gap) / 2 : len;
+    for (let s = ((o % GAP) + GAP) % GAP; s < len; s += GAP) if (s < a || (gap && s > len - a)) pts.push([x1 + (x2 - x1) * s / len + origin[0], y1 + (y2 - y1) * s / len + origin[1]]);
+  });
+  const g = $("dots"); while (g.childElementCount < pts.length) { const c = document.createElementNS(SVGNS, "circle"); c.setAttribute("r", 3); g.append(c); }
+  while (g.childElementCount > pts.length) g.lastChild.remove();
+  pts.forEach(([x, y], i) => { g.children[i].setAttribute("cx", x); g.children[i].setAttribute("cy", y); });
+  $("seek").value = pos; $("time").textContent = eng(pos * data.duration, "с");
+  plot();
+}
+function eng(v, unit) {
+  if (!v) return "0 " + unit;
+  const p = [[1e9, "Г"], [1e6, "М"], [1e3, "к"], [1, ""], [1e-3, "м"], [1e-6, "мк"], [1e-9, "н"], [1e-12, "п"], [1e-15, "ф"]].find(([k]) => Math.abs(v) >= k * 0.9995) ?? [1e-15, "ф"];
+  return +(v / p[0]).toPrecision(3) + " " + p[1] + unit;
+}
+const names = () => Object.keys(data.waves).slice(0, COLORS.length).filter((n) => data.waves[n].length);
+function plot() {
+  const c = $("plot"), list = names(); c.hidden = !list.length; if (c.hidden) return;
+  const w = c.clientWidth, h = c.clientHeight, d = devicePixelRatio || 1; if (!w) return;
+  if (c.width !== Math.round(w * d) || c.height !== Math.round(h * d)) { c.width = Math.round(w * d); c.height = Math.round(h * d); }
+  const x = c.getContext("2d"), css = getComputedStyle(document.body), line = getComputedStyle($("play")).borderTopColor;
+  x.setTransform(d, 0, 0, d, 0, 0); x.clearRect(0, 0, w, h); x.font = "12px system-ui"; x.fillStyle = css.color;
+  const vis = list.filter((n) => !hiddenNodes.has(n)), all = vis.flatMap((n) => data.waves[n].map((p) => p[1]));
+  let lo = Math.min(0, ...all), hi = Math.max(0, ...all); if (hi - lo < 1e-9) hi = lo + 1; const m = (hi - lo) * 0.06; lo -= m; hi += m;
+  const X = (t) => 52 + t / data.duration * (w - 58), Y = (v) => 8 + (hi - v) / (hi - lo) * (h - 16);
+  x.textAlign = "right"; x.textBaseline = "middle"; x.strokeStyle = line; x.lineWidth = 1;
+  for (const v of new Set([hi - m, 0, lo + m])) { x.beginPath(); x.moveTo(52, Y(v)); x.lineTo(w - 6, Y(v)); x.stroke(); x.fillText(eng(+v.toPrecision(3), "В"), 48, Math.max(8, Math.min(h - 8, Y(v)))); }
+  x.lineWidth = 2; x.lineJoin = "round";
+  for (const n of vis) { x.strokeStyle = COLORS[list.indexOf(n)]; x.beginPath(); data.waves[n].forEach(([t, v], i) => i ? x.lineTo(X(t), Y(v)) : x.moveTo(X(t), Y(v))); x.stroke(); }
+  const t = pos * data.duration; x.strokeStyle = css.color; x.lineWidth = 1; x.beginPath(); x.moveTo(X(t), 4); x.lineTo(X(t), h - 4); x.stroke();
+  for (const n of list) { const a = data.waves[n], i = Math.min(a.length - 1, Math.round(pos * (a.length - 1))); const el = $("legend").querySelector(`[data-i="${list.indexOf(n)}"]`); if (el) el.textContent = `${n}: ${a[i][1].toFixed(2)} В`; }
+}
+function legend() {
+  $("legend").replaceChildren(...names().map((n, i) => {
+    const l = document.createElement("label"), b = document.createElement("input"), c = document.createElement("i"), s = document.createElement("span");
+    b.type = "checkbox"; b.checked = !hiddenNodes.has(n); b.onchange = () => { b.checked ? hiddenNodes.delete(n) : hiddenNodes.add(n); draw(); };
+    c.style.background = COLORS[i]; s.dataset.i = i; l.append(b, c, s); return l; }));
+}
+
+// ---- sliders: the host runs the tool again with the new value ----
+let busy = false, queued = null, ranges = {};
+function params() {
+  if (!canCall) return;
+  const many = {}; data.params.forEach((p) => many[p.name] = (many[p.name] ?? 0) + 1);
+  const active = document.activeElement?.id;
+  const rows = data.params.map((p) => {
+    const row = document.createElement("div"), l = document.createElement("label"), id = `p-${p.index}-${p.key}`; row.className = "param";
+    l.textContent = p.name + (many[p.name] > 1 ? " " + p.n : ""); l.htmlFor = id;
+    if (p.unit === "switch") {
+      const b = document.createElement("button"); b.id = id; b.textContent = p.value ? "Замкнуть" : "Разомкнуть";
+      b.onclick = () => rerun({ index: p.index, key: p.key, value: p.value ? 0 : 1 }); row.append(l, b); return row; }
+    const base = ranges[id] ??= p.value, i = document.createElement("input"), o = document.createElement("output");
+    i.type = "range"; i.id = id; i.min = -1; i.max = 1; i.step = 0.02; i.value = Math.log10(p.value / base);
+    const val = () => +(base * 10 ** i.value).toPrecision(3);
+    o.textContent = eng(p.value, p.unit); i.oninput = () => { o.textContent = eng(val(), p.unit); };
+    i.onchange = () => rerun({ index: p.index, key: p.key, value: val() }); row.append(l, i, o); return row; });
+  const more = document.createElement("details"), sum = document.createElement("summary"); sum.textContent = "Ещё номиналы"; more.append(sum, ...rows.slice(4));
+  more.open = !!$("params").querySelector("details")?.open;
+  $("params").replaceChildren(...rows.slice(0, 4), ...(rows.length > 4 ? [more] : []));
+  if (active) $(active)?.focus();
+}
+async function rerun(change) {
+  if (busy) { queued = change; return; }
+  busy = true; status("Пересчитываю в Falstad…");
+  try { await onResult(await request("tools/call", { name: "show_in_chat", arguments: { circuit: data.xml, changes: [change], ...JSON.parse(JSON.stringify(args)) } })); }
+  catch (e) { status("Не удалось пересчитать: " + e.message, true); }
+  busy = false; if (queued) { const q = queued; queued = null; rerun(q); }
+}
+
+// ---- controls ----
+const label = () => { $("play").textContent = playing ? "Пауза" : "Пуск"; };
+$("play").onclick = () => { playing = !playing; label(); };
+$("seek").oninput = () => { playing = false; label(); pos = Math.min(0.9999, +$("seek").value); draw(); };
+const scrub = (e) => { if (e.type === "pointermove" && !e.buttons) return; const r = $("plot").getBoundingClientRect(); playing = false; label();
+  pos = Math.max(0, Math.min(0.9999, (e.clientX - r.left - 52) / (r.width - 58))); draw(); };
+$("plot").onpointerdown = (e) => { $("plot").setPointerCapture(e.pointerId); scrub(e); }; $("plot").onpointermove = scrub;
+function tick(t) {
+  if (playing && data && frames) { pos = (pos + Math.min(0.1, (t - last) / 1000) / LOOP_S * +$("speed").value) % 1; try { draw(); } catch (e) { playing = false; status(e.message, true); } }
+  last = t; requestAnimationFrame(tick);
+}
+label(); requestAnimationFrame(tick);
+let size = "";
+new ResizeObserver(() => { const width = Math.ceil(document.documentElement.clientWidth), height = Math.ceil(document.body.getBoundingClientRect().height);
+  if (size !== (size = width + "x" + height)) post({ method: "ui/notifications/size-changed", params: { width, height } }); if (data) draw(); }).observe(document.body);
+request("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "falstad-view", version: "0.2.0" }, clientInfo: { name: "falstad-view", version: "0.2.0" }, appCapabilities: { availableDisplayModes: ["inline"] } })
+  .then((r) => { canCall = !!r?.hostCapabilities?.serverTools; context(r?.hostContext); post({ method: "ui/notifications/initialized", params: {} }); if (data) params(); })
+  .catch((e) => status("Чат не ответил: " + e.message, true));
+</script>
+</body>
+</html>

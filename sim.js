@@ -10,7 +10,7 @@ const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css
   ".svg": "image/svg+xml", ".png": "image/png", ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf",
   ".txt": "text/plain", ".wasm": "application/wasm" };
 
-let server, base, browser, page, lastCircuit;
+let server, base, browser, page, lastCircuit, hiddenBrowser, hiddenPage;
 const headless = () => process.env.FALSTAD_HEADLESS === "1";   // default: a visible window the user can watch and use
 
 function startServer() {
@@ -26,22 +26,18 @@ function startServer() {
   });
 }
 
-async function launch() {
+async function launch(hide = headless()) {
   const opts = process.env.FALSTAD_BROWSER_PATH ? { executablePath: process.env.FALSTAD_BROWSER_PATH } : null;
   const tries = opts ? [opts] : [{ channel: "msedge" }, { channel: "chrome" }];
   let err;
   for (const t of tries) {
-    try { return await chromium.launch({ headless: headless(), ...t,
-      args: headless() ? [] : ["--window-size=1280,900"] }); } catch (e) { err = e; }
+    try { return await chromium.launch({ headless: hide, ...t,
+      args: hide ? [] : ["--window-size=1280,900"] }); } catch (e) { err = e; }
   }
   throw new Error("No Edge/Chrome found (set FALSTAD_BROWSER_PATH to a browser .exe): " + err?.message);
 }
 
-export async function ensure() {
-  if (page && !page.isClosed()) return page;
-  if (!server) await startServer();
-  if (!browser?.isConnected()) browser = await launch();   // also recovers from a crashed browser
-  page = await browser.newPage({ viewport: headless() ? { width: 1200, height: 800 } : null });
+async function openSimulator(page) {
   page.on("pageerror", (e) => console.error("page error:", e.message));
   // the page references a dropbox script; keep everything local so it also works (and starts fast) offline
   await page.route((url) => !url.href.startsWith(base), (r) => r.abort());
@@ -49,6 +45,30 @@ export async function ensure() {
   await page.goto(base + "circuitjs.html?cct=" + encodeURIComponent("$ 1 0.000005 10 50 5 50"), { waitUntil: "load" });
   await page.waitForFunction(() => !!window.CircuitJS1, null, { timeout: 30000 });
   await page.evaluate(() => window.CircuitJS1.setSimRunning(false));
+}
+
+// Separate invisible simulator for in-chat recordings, so the user's window is never disturbed.
+export async function ensureHidden() {
+  if (hiddenPage && !hiddenPage.isClosed()) return hiddenPage;
+  if (!server) await startServer();
+  if (!hiddenBrowser?.isConnected()) hiddenBrowser = await launch(true);
+  const p = await hiddenBrowser.newPage({ viewport: { width: 1200, height: 800 } });
+  await openSimulator(p);
+  return hiddenPage = p;
+}
+
+// the circuit in the visible window, or null when there is none
+export async function openCircuit() {
+  if (page && !page.isClosed()) return exportCircuit();
+  return lastCircuit ?? null;
+}
+
+export async function ensure() {
+  if (page && !page.isClosed()) return page;
+  if (!server) await startServer();
+  if (!browser?.isConnected()) browser = await launch();   // also recovers from a crashed browser
+  page = await browser.newPage({ viewport: headless() ? { width: 1200, height: 800 } : null });
+  await openSimulator(page);
   // the user may have closed the window: bring back the last loaded circuit
   if (lastCircuit) await page.evaluate((t) => window.CircuitJS1.importCircuit(t, false), lastCircuit);
   return page;
@@ -165,4 +185,4 @@ export async function nodeVoltage(name) {
   return p.evaluate((n) => window.CircuitJS1.getNodeVoltage(n), name);
 }
 
-export async function close() { try { await browser?.close(); } catch {} try { server?.close(); } catch {} }
+export async function close() { for (const b of [browser, hiddenBrowser]) try { await b?.close(); } catch {} try { server?.close(); } catch {} }
